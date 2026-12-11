@@ -1,3 +1,4 @@
+
 .venv/
 __pycache__/
 *.py[cod]
@@ -5,3 +6,6 @@ __pycache__/
 .pytest_cache/
 .streamlit/secrets.toml
 .DS_Store
+
+# Local API usage counters
+/data/api_usage.json

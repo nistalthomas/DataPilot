@@ -168,14 +168,31 @@ def test_empty_dataframe_is_rejected():
     assert "empty" in result["message"]
 
 
-def test_missing_provider_is_handled(sample_dataframe):
+
+def test_missing_provider_automatically_uses_router(
+    sample_dataframe,
+    monkeypatch
+):
+    mock_router = MockProvider({
+        "action": "dataset_summary",
+        "arguments": {},
+        "needs_clarification": False
+    })
+
+    monkeypatch.setattr(
+        "src.agent.agent.ProviderRouter",
+        lambda: mock_router
+    )
+
     result = process_question(
         "Summarise this dataset.",
         sample_dataframe
     )
 
-    assert result["success"] is False
-    assert "No AI provider" in result["message"]
+    assert result["success"] is True
+    assert result["tool_name"] == "dataset_summary"
+    assert result["explanation"] == "Here is the analysis result."
+
 
 
 def test_explanation_failure_uses_deterministic_fallback(sample_dataframe):

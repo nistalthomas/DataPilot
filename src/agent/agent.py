@@ -5,6 +5,10 @@ from typing import Any
 import pandas as pd
 
 from src.agent.tools import TOOL_SCHEMAS, execute_tool
+from src.agent.provider_router import (
+    ProviderRouter,
+    ProviderUnavailableError,
+)
 
 
 SYSTEM_PROMPT = """
@@ -36,6 +40,7 @@ Return only a valid JSON object using this structure:
 }
 
 If clarification is required, use:
+
 {
     "action": null,
     "arguments": {},
@@ -81,8 +86,11 @@ def _parse_tool_plan(response: Any) -> dict:
     """
     Parse and validate the basic structure of an LLM tool plan.
 
-    Detailed tool argument validation is performed separately
-    by execute_tool().
+    Supports both provider response formats:
+    - action
+    - tool
+
+    The returned structure always uses the canonical 'action' key.
     """
 
     if isinstance(response, str):
@@ -98,6 +106,7 @@ def _parse_tool_plan(response: Any) -> dict:
 
     allowed_keys = {
         "action",
+        "tool",
         "arguments",
         "needs_clarification",
         "clarification_question"
@@ -105,6 +114,11 @@ def _parse_tool_plan(response: Any) -> dict:
 
     if set(response.keys()) - allowed_keys:
         raise ValueError("The AI response contains unexpected fields.")
+
+    if "action" in response and "tool" in response:
+        raise ValueError(
+            "The AI response cannot contain both action and tool."
+        )
 
     needs_clarification = response.get(
         "needs_clarification",
@@ -118,6 +132,9 @@ def _parse_tool_plan(response: Any) -> dict:
         "clarification_question",
         ""
     )
+
+    if clarification_question is None:
+        clarification_question = ""
 
     if not isinstance(clarification_question, str):
         raise ValueError("Invalid clarification question.")
@@ -135,7 +152,7 @@ def _parse_tool_plan(response: Any) -> dict:
             "clarification_question": clarification_question.strip()
         }
 
-    action = response.get("action")
+    action = response.get("action", response.get("tool"))
     arguments = response.get("arguments")
 
     if not isinstance(action, str) or not action.strip():
@@ -145,7 +162,7 @@ def _parse_tool_plan(response: Any) -> dict:
         raise ValueError("Tool arguments must be a JSON object.")
 
     return {
-        "action": action,
+        "action": action.strip(),
         "arguments": arguments,
         "needs_clarification": False,
         "clarification_question": ""
@@ -190,7 +207,10 @@ def _make_json_safe(value: Any) -> Any:
         if pd.isna(value) or value in (float("inf"), float("-inf")):
             return None
 
-    if pd.isna(value) if not isinstance(value, (str, bytes)) else False:
+    if isinstance(value, (str, bytes)):
+        return value
+
+    if pd.isna(value):
         return None
 
     if isinstance(value, (str, int, float, bool)):
@@ -225,15 +245,13 @@ def process_question(
     Process a user's analytical question.
 
     Workflow:
-    1. Build a compact dataset context.
-    2. Ask the provider to select an approved tool.
-    3. Validate the proposed tool plan.
-    4. Execute the tool locally using Python.
-    5. Ask the provider to explain the verified result.
-
-    The provider must implement:
-        generate_tool_plan(messages, schema)
-        explain_result(question, result)
+    1. Validate the question and dataframe.
+    2. Use an explicitly supplied provider or initialize the router.
+    3. Build compact dataset context.
+    4. Generate and validate the analytical tool plan.
+    5. Execute the approved tool locally using Python.
+    6. Explain the verified result.
+    7. Use a deterministic explanation if AI explanation fails.
     """
 
     if not isinstance(question, str) or not question.strip():
@@ -254,16 +272,14 @@ def process_question(
             "message": "The dataset is empty."
         }
 
-    if provider is None:
-        return {
-            "success": False,
-            "message": (
-                "No AI provider is currently available. "
-                "Please use the available manual analysis tools."
-            )
-        }
-
     try:
+        # Use the supplied provider when testing or explicitly requested.
+        # Otherwise, automatically initialize the provider router.
+        active_provider = provider
+
+        if active_provider is None:
+            active_provider = ProviderRouter()
+
         dataset_context = _build_dataset_context(dataframe)
 
         messages = [
@@ -280,8 +296,8 @@ def process_question(
             }
         ]
 
-        # Stage 1: Ask the provider to select an approved tool.
-        raw_plan = provider.generate_tool_plan(
+        # Stage 1: Generate an analytical tool plan.
+        raw_plan = active_provider.generate_tool_plan(
             messages,
             TOOL_SCHEMAS
         )
@@ -311,14 +327,17 @@ def process_question(
 
         safe_result = _make_json_safe(execution["result"])
 
-        # Stage 3: Ask the provider to explain the verified result.
+        # Stage 3: Explain the verified Python result.
         try:
-            explanation = provider.explain_result(
+            explanation = active_provider.explain_result(
                 question.strip(),
                 safe_result
             )
 
-            if not isinstance(explanation, str) or not explanation.strip():
+            if (
+                not isinstance(explanation, str)
+                or not explanation.strip()
+            ):
                 explanation = _build_deterministic_explanation(
                     plan["action"],
                     safe_result
@@ -337,6 +356,16 @@ def process_question(
             "arguments": plan["arguments"],
             "result": safe_result,
             "explanation": explanation
+        }
+
+    except ProviderUnavailableError:
+        return {
+            "success": False,
+            "message": (
+                "Both configured AI providers are currently unavailable "
+                "or their application request limits have been reached. "
+                "Please try again later or use the manual analysis tools."
+            )
         }
 
     except Exception:
