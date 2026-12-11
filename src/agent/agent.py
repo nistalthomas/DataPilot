@@ -1,4 +1,5 @@
 
+import hashlib
 import json
 from typing import Any
 
@@ -9,6 +10,7 @@ from src.agent.provider_router import (
     ProviderRouter,
     ProviderUnavailableError,
 )
+from src.agent.cache_manager import CacheManager
 
 
 SYSTEM_PROMPT = """
@@ -53,6 +55,12 @@ The dataset profile is context, not a source of invented answers.
 """
 
 
+# Shared cache instance.
+# This allows cached responses to survive between questions
+# during the lifetime of the application.
+_DEFAULT_CACHE_MANAGER = CacheManager()
+
+
 def _build_dataset_context(dataframe: pd.DataFrame) -> dict:
     """
     Build a compact dataset description for the LLM.
@@ -80,6 +88,45 @@ def _build_dataset_context(dataframe: pd.DataFrame) -> dict:
         "column_count": int(len(dataframe.columns)),
         "columns": columns
     }
+
+
+def _get_dataset_fingerprint(dataframe: pd.DataFrame) -> str:
+    """
+    Generate a fingerprint representing the current dataset.
+
+    The fingerprint changes when dataset values, columns,
+    data types or index values change.
+
+    Raw dataset records are never sent to an AI provider.
+    """
+
+    metadata = {
+        "columns": [str(column) for column in dataframe.columns],
+        "dtypes": [str(dtype) for dtype in dataframe.dtypes],
+        "shape": list(dataframe.shape),
+    }
+
+    metadata_bytes = json.dumps(
+        metadata,
+        sort_keys=True
+    ).encode("utf-8")
+
+    try:
+        dataframe_hash = pd.util.hash_pandas_object(
+            dataframe,
+            index=True
+        ).values.tobytes()
+
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "Could not generate a fingerprint for this dataset."
+        ) from error
+
+    digest = hashlib.sha256()
+    digest.update(metadata_bytes)
+    digest.update(dataframe_hash)
+
+    return digest.hexdigest()
 
 
 def _parse_tool_plan(response: Any) -> dict:
@@ -207,13 +254,16 @@ def _make_json_safe(value: Any) -> Any:
         if pd.isna(value) or value in (float("inf"), float("-inf")):
             return None
 
-    if isinstance(value, (str, bytes)):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+
+    if isinstance(value, str):
         return value
 
     if pd.isna(value):
         return None
 
-    if isinstance(value, (str, int, float, bool)):
+    if isinstance(value, (int, float, bool)):
         return value
 
     return str(value)
@@ -239,19 +289,22 @@ def _build_deterministic_explanation(
 def process_question(
     question: str,
     dataframe: pd.DataFrame,
-    provider: Any = None
+    provider: Any = None,
+    cache_manager: CacheManager = None,
 ) -> dict:
     """
     Process a user's analytical question.
 
     Workflow:
     1. Validate the question and dataframe.
-    2. Use an explicitly supplied provider or initialize the router.
-    3. Build compact dataset context.
-    4. Generate and validate the analytical tool plan.
-    5. Execute the approved tool locally using Python.
-    6. Explain the verified result.
-    7. Use a deterministic explanation if AI explanation fails.
+    2. Generate a fingerprint of the current dataset.
+    3. Check whether a complete response is already cached.
+    4. Initialize the provider if no cached response exists.
+    5. Generate and validate the analytical tool plan.
+    6. Execute the approved tool locally using Python.
+    7. Explain the verified result.
+    8. Cache the complete successful response.
+    9. Use deterministic explanation if AI explanation fails.
     """
 
     if not isinstance(question, str) or not question.strip():
@@ -272,9 +325,32 @@ def process_question(
             "message": "The dataset is empty."
         }
 
+    active_cache = (
+        cache_manager
+        if cache_manager is not None
+        else _DEFAULT_CACHE_MANAGER
+    )
+
+    normalized_question = question.strip()
+
     try:
-        # Use the supplied provider when testing or explicitly requested.
-        # Otherwise, automatically initialize the provider router.
+        # Stage 1: Generate a fingerprint for the current dataset.
+        dataset_version = _get_dataset_fingerprint(dataframe)
+
+        # Stage 2: Check whether the complete response is cached.
+        cached_response = active_cache.get(
+            dataset_version=dataset_version,
+            question=normalized_question,
+            tool_name="complete_response",
+            arguments={}
+        )
+
+        if cached_response is not None:
+            cached_response = dict(cached_response)
+            cached_response["cache_hit"] = True
+            return cached_response
+
+        # Stage 3: Initialize the provider only after a cache miss.
         active_provider = provider
 
         if active_provider is None:
@@ -290,13 +366,13 @@ def process_question(
             {
                 "role": "user",
                 "content": json.dumps({
-                    "question": question.strip(),
+                    "question": normalized_question,
                     "dataset_context": dataset_context
                 })
             }
         ]
 
-        # Stage 1: Generate an analytical tool plan.
+        # Stage 4: Generate an analytical tool plan.
         raw_plan = active_provider.generate_tool_plan(
             messages,
             TOOL_SCHEMAS
@@ -308,10 +384,11 @@ def process_question(
             return {
                 "success": True,
                 "needs_clarification": True,
-                "message": plan["clarification_question"]
+                "message": plan["clarification_question"],
+                "cache_hit": False
             }
 
-        # Stage 2: Validate and execute the selected tool locally.
+        # Stage 5: Validate and execute the selected tool locally.
         execution = execute_tool(
             dataframe,
             plan["action"],
@@ -327,10 +404,10 @@ def process_question(
 
         safe_result = _make_json_safe(execution["result"])
 
-        # Stage 3: Explain the verified Python result.
+        # Stage 6: Explain the verified Python result.
         try:
             explanation = active_provider.explain_result(
-                question.strip(),
+                normalized_question,
                 safe_result
             )
 
@@ -349,14 +426,26 @@ def process_question(
                 safe_result
             )
 
-        return {
+        response = {
             "success": True,
             "needs_clarification": False,
             "tool_name": plan["action"],
             "arguments": plan["arguments"],
             "result": safe_result,
-            "explanation": explanation
+            "explanation": explanation,
+            "cache_hit": False
         }
+
+        # Stage 7: Store the complete successful response.
+        active_cache.set(
+            dataset_version=dataset_version,
+            question=normalized_question,
+            tool_name="complete_response",
+            arguments={},
+            result=response
+        )
+
+        return response
 
     except ProviderUnavailableError:
         return {
