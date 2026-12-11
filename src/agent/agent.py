@@ -1,0 +1,349 @@
+
+import json
+from typing import Any
+
+import pandas as pd
+
+from src.agent.tools import TOOL_SCHEMAS, execute_tool
+
+
+SYSTEM_PROMPT = """
+You are the analytical assistant for DataPilot.
+
+Your task is to understand the user's question and select one approved
+analysis tool from the supplied tool registry.
+
+STRICT RULES:
+1. Select only tools present in the supplied registry.
+2. Never generate Python code, SQL, shell commands, or arbitrary instructions.
+3. Use only the supplied dataset column names.
+4. Never invent numerical results.
+5. If the question is unrelated to the dataset, request clarification
+   or explain that the dataset cannot answer it.
+6. If a column or requested operation is ambiguous, ask the user
+   for clarification instead of guessing.
+7. If the user asks about causation, remember that correlation alone
+   cannot establish causation.
+8. Do not assume that a statistical test proves a hypothesis.
+
+Return only a valid JSON object using this structure:
+
+{
+    "action": "approved_tool_name",
+    "arguments": {},
+    "needs_clarification": false,
+    "clarification_question": ""
+}
+
+If clarification is required, use:
+{
+    "action": null,
+    "arguments": {},
+    "needs_clarification": true,
+    "clarification_question": "Your question here"
+}
+
+Only Python analysis results are numerical evidence.
+The dataset profile is context, not a source of invented answers.
+"""
+
+
+def _build_dataset_context(dataframe: pd.DataFrame) -> dict:
+    """
+    Build a compact dataset description for the LLM.
+
+    Raw dataset records are never included.
+    """
+
+    columns = []
+
+    for column in dataframe.columns:
+        missing_count = int(dataframe[column].isna().sum())
+
+        columns.append({
+            "name": str(column),
+            "dtype": str(dataframe[column].dtype),
+            "missing_count": missing_count,
+            "missing_percentage": round(
+                missing_count / len(dataframe) * 100,
+                2
+            )
+        })
+
+    return {
+        "row_count": int(len(dataframe)),
+        "column_count": int(len(dataframe.columns)),
+        "columns": columns
+    }
+
+
+def _parse_tool_plan(response: Any) -> dict:
+    """
+    Parse and validate the basic structure of an LLM tool plan.
+
+    Detailed tool argument validation is performed separately
+    by execute_tool().
+    """
+
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                "The AI returned an invalid JSON response."
+            ) from error
+
+    if not isinstance(response, dict):
+        raise ValueError("The AI response must be a JSON object.")
+
+    allowed_keys = {
+        "action",
+        "arguments",
+        "needs_clarification",
+        "clarification_question"
+    }
+
+    if set(response.keys()) - allowed_keys:
+        raise ValueError("The AI response contains unexpected fields.")
+
+    needs_clarification = response.get(
+        "needs_clarification",
+        False
+    )
+
+    if not isinstance(needs_clarification, bool):
+        raise ValueError("Invalid clarification status.")
+
+    clarification_question = response.get(
+        "clarification_question",
+        ""
+    )
+
+    if not isinstance(clarification_question, str):
+        raise ValueError("Invalid clarification question.")
+
+    if needs_clarification:
+        if not clarification_question.strip():
+            raise ValueError(
+                "A clarification question must be provided."
+            )
+
+        return {
+            "action": None,
+            "arguments": {},
+            "needs_clarification": True,
+            "clarification_question": clarification_question.strip()
+        }
+
+    action = response.get("action")
+    arguments = response.get("arguments")
+
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError("The AI did not select a valid tool.")
+
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object.")
+
+    return {
+        "action": action,
+        "arguments": arguments,
+        "needs_clarification": False,
+        "clarification_question": ""
+    }
+
+
+def _make_json_safe(value: Any) -> Any:
+    """
+    Convert analysis results into JSON-compatible Python values.
+
+    Handles DataFrames, Series, NumPy values and missing values.
+    """
+
+    if isinstance(value, pd.DataFrame):
+        return [
+            _make_json_safe(record)
+            for record in value.to_dict(orient="records")
+        ]
+
+    if isinstance(value, pd.Series):
+        return _make_json_safe(value.to_dict())
+
+    if isinstance(value, dict):
+        return {
+            str(key): _make_json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [_make_json_safe(item) for item in value]
+
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return _make_json_safe(value.item())
+        except (ValueError, TypeError):
+            pass
+
+    if value is None:
+        return None
+
+    if isinstance(value, float):
+        if pd.isna(value) or value in (float("inf"), float("-inf")):
+            return None
+
+    if pd.isna(value) if not isinstance(value, (str, bytes)) else False:
+        return None
+
+    if isinstance(value, (str, int, float, bool)):
+        return value
+
+    return str(value)
+
+
+def _build_deterministic_explanation(
+    tool_name: str,
+    result: Any
+) -> str:
+    """
+    Provide a basic explanation when the LLM is unavailable.
+
+    This function does not generate or invent analytical values.
+    """
+
+    return (
+        f"The analysis using '{tool_name}' was completed successfully. "
+        "The verified Python results are available for review below. "
+        "AI-generated explanation is currently unavailable."
+    )
+
+
+def process_question(
+    question: str,
+    dataframe: pd.DataFrame,
+    provider: Any = None
+) -> dict:
+    """
+    Process a user's analytical question.
+
+    Workflow:
+    1. Build a compact dataset context.
+    2. Ask the provider to select an approved tool.
+    3. Validate the proposed tool plan.
+    4. Execute the tool locally using Python.
+    5. Ask the provider to explain the verified result.
+
+    The provider must implement:
+        generate_tool_plan(messages, schema)
+        explain_result(question, result)
+    """
+
+    if not isinstance(question, str) or not question.strip():
+        return {
+            "success": False,
+            "message": "Please enter a valid analytical question."
+        }
+
+    if not isinstance(dataframe, pd.DataFrame):
+        return {
+            "success": False,
+            "message": "A valid pandas DataFrame is required."
+        }
+
+    if dataframe.empty:
+        return {
+            "success": False,
+            "message": "The dataset is empty."
+        }
+
+    if provider is None:
+        return {
+            "success": False,
+            "message": (
+                "No AI provider is currently available. "
+                "Please use the available manual analysis tools."
+            )
+        }
+
+    try:
+        dataset_context = _build_dataset_context(dataframe)
+
+        messages = [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT
+            },
+            {
+                "role": "user",
+                "content": json.dumps({
+                    "question": question.strip(),
+                    "dataset_context": dataset_context
+                })
+            }
+        ]
+
+        # Stage 1: Ask the provider to select an approved tool.
+        raw_plan = provider.generate_tool_plan(
+            messages,
+            TOOL_SCHEMAS
+        )
+
+        plan = _parse_tool_plan(raw_plan)
+
+        if plan["needs_clarification"]:
+            return {
+                "success": True,
+                "needs_clarification": True,
+                "message": plan["clarification_question"]
+            }
+
+        # Stage 2: Validate and execute the selected tool locally.
+        execution = execute_tool(
+            dataframe,
+            plan["action"],
+            plan["arguments"]
+        )
+
+        if not execution["success"]:
+            return {
+                "success": False,
+                "tool_name": plan["action"],
+                "message": execution["error"]
+            }
+
+        safe_result = _make_json_safe(execution["result"])
+
+        # Stage 3: Ask the provider to explain the verified result.
+        try:
+            explanation = provider.explain_result(
+                question.strip(),
+                safe_result
+            )
+
+            if not isinstance(explanation, str) or not explanation.strip():
+                explanation = _build_deterministic_explanation(
+                    plan["action"],
+                    safe_result
+                )
+
+        except Exception:
+            explanation = _build_deterministic_explanation(
+                plan["action"],
+                safe_result
+            )
+
+        return {
+            "success": True,
+            "needs_clarification": False,
+            "tool_name": plan["action"],
+            "arguments": plan["arguments"],
+            "result": safe_result,
+            "explanation": explanation
+        }
+
+    except Exception:
+        return {
+            "success": False,
+            "message": (
+                "The AI analysis could not be completed. "
+                "Please try rephrasing your question."
+            )
+        }
