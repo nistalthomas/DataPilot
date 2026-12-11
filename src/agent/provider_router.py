@@ -26,9 +26,18 @@ class ProviderRouter:
     """
     Coordinate DataPilot's AI providers.
 
-    Selects the primary provider, checks application-level quotas,
-    and falls back to Groq when Gemini cannot complete a request.
+    Handles provider selection, daily quotas, cooldowns,
+    and fallback between Gemini and Groq.
     """
+
+    RATE_LIMIT_TERMS = (
+        "429",
+        "rate limit",
+        "rate_limit",
+        "resource_exhausted",
+        "too many requests",
+        "quota exceeded",
+    )
 
     def __init__(
         self,
@@ -42,8 +51,6 @@ class ProviderRouter:
 
         self.quota_manager = quota_manager or QuotaManager()
 
-        # If providers are explicitly supplied, use exactly those.
-        # This supports isolated testing without real API providers.
         if providers is not None:
             self.providers = providers
         else:
@@ -73,10 +80,23 @@ class ProviderRouter:
 
         return order
 
+    def _is_rate_limit_error(self, error: Exception) -> bool:
+        """Identify errors that indicate provider rate limiting."""
+
+        message = str(error).lower()
+
+        error_name = type(error).__name__.lower()
+
+        if "ratelimit" in error_name or "resourceexhausted" in error_name:
+            return True
+
+        return any(
+            term in message
+            for term in self.RATE_LIMIT_TERMS
+        )
+
     def _is_recoverable_error(self, error: Exception) -> bool:
-        """
-        Identify errors for which trying another provider is reasonable.
-        """
+        """Determine whether trying another provider is reasonable."""
 
         message = str(error).lower()
 
@@ -97,7 +117,7 @@ class ProviderRouter:
         return True
 
     def _execute_with_fallback(self, method_name: str, *args) -> Any:
-        """Execute a provider method with quota checks and fallback."""
+        """Execute a provider method with quota checks and cooldowns."""
 
         errors = []
 
@@ -110,6 +130,19 @@ class ProviderRouter:
                 )
                 continue
 
+            # Skip providers that are currently cooling down.
+            if self.quota_manager.is_cooling_down(provider_name):
+                remaining = self.quota_manager.get_cooldown_remaining(
+                    provider_name
+                )
+
+                errors.append(
+                    f"{provider_name}: cooling down for "
+                    f"{remaining:.1f} more seconds."
+                )
+                continue
+
+            # Check and record the application-level request quota.
             try:
                 self.quota_manager.record_request(provider_name)
 
@@ -117,6 +150,7 @@ class ProviderRouter:
                 errors.append(str(error))
                 continue
 
+            # Attempt the actual provider operation.
             try:
                 method = getattr(provider, method_name)
                 return method(*args)
@@ -125,6 +159,13 @@ class ProviderRouter:
                 errors.append(
                     f"{provider_name}: {type(error).__name__}: {error}"
                 )
+
+                # Activate cooldown only for rate-limit errors.
+                if self._is_rate_limit_error(error):
+                    self.quota_manager.set_cooldown(
+                        provider_name,
+                        QuotaManager.DEFAULT_COOLDOWN_SECONDS,
+                    )
 
                 if not self._is_recoverable_error(error):
                     break

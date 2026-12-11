@@ -11,11 +11,13 @@ from src.agent.quota_manager import QuotaExceededError
 
 
 class FakeQuotaManager:
-    """Simulate provider quota management without writing files."""
+    """Simulate quota and cooldown management without writing files."""
 
-    def __init__(self, exhausted=None):
+    def __init__(self, exhausted=None, cooling_down=None):
         self.exhausted = exhausted or set()
+        self.cooling_down = cooling_down or set()
         self.requests = []
+        self.cooldowns_set = []
 
     def record_request(self, provider):
         if provider in self.exhausted:
@@ -24,6 +26,16 @@ class FakeQuotaManager:
             )
 
         self.requests.append(provider)
+
+    def is_cooling_down(self, provider):
+        return provider in self.cooling_down
+
+    def get_cooldown_remaining(self, provider):
+        return 60.0 if provider in self.cooling_down else 0.0
+
+    def set_cooldown(self, provider, seconds=60):
+        self.cooling_down.add(provider)
+        self.cooldowns_set.append((provider, seconds))
 
 
 def create_provider():
@@ -259,3 +271,111 @@ def test_nonrecoverable_error_does_not_trigger_fallback():
         router.generate_tool_plan([], [])
 
     groq.generate_tool_plan.assert_not_called()
+
+
+def test_cooling_down_gemini_is_skipped():
+    gemini = create_provider()
+    groq = create_provider()
+    quota = FakeQuotaManager(cooling_down={"gemini"})
+
+    router = create_router(
+        gemini=gemini,
+        groq=groq,
+        quota_manager=quota,
+    )
+
+    result = router.generate_tool_plan([], [])
+
+    assert result["action"] == "dataset_summary"
+    gemini.generate_tool_plan.assert_not_called()
+    groq.generate_tool_plan.assert_called_once()
+    assert quota.requests == ["groq"]
+
+
+def test_cooling_down_groq_is_skipped():
+    gemini = create_provider()
+    groq = create_provider()
+    quota = FakeQuotaManager(cooling_down={"groq"})
+
+    gemini.generate_tool_plan.side_effect = RuntimeError(
+        "Gemini unavailable."
+    )
+
+    router = create_router(
+        gemini=gemini,
+        groq=groq,
+        quota_manager=quota,
+    )
+
+    with pytest.raises(ProviderUnavailableError):
+        router.generate_tool_plan([], [])
+
+    groq.generate_tool_plan.assert_not_called()
+
+
+def test_rate_limit_error_activates_gemini_cooldown():
+    gemini = create_provider()
+    groq = create_provider()
+    quota = FakeQuotaManager()
+
+    gemini.generate_tool_plan.side_effect = RuntimeError(
+        "429 Too Many Requests: rate limit exceeded."
+    )
+
+    router = create_router(
+        gemini=gemini,
+        groq=groq,
+        quota_manager=quota,
+    )
+
+    router.generate_tool_plan([], [])
+
+    assert quota.cooldowns_set == [("gemini", 60)]
+    groq.generate_tool_plan.assert_called_once()
+
+
+def test_cooling_down_gemini_and_groq_raises_error():
+    gemini = create_provider()
+    groq = create_provider()
+
+    quota = FakeQuotaManager(
+        cooling_down={"gemini", "groq"}
+    )
+
+    router = create_router(
+        gemini=gemini,
+        groq=groq,
+        quota_manager=quota,
+    )
+
+    with pytest.raises(ProviderUnavailableError):
+        router.generate_tool_plan([], [])
+
+    gemini.generate_tool_plan.assert_not_called()
+    groq.generate_tool_plan.assert_not_called()
+    assert quota.requests == []
+
+
+def test_rate_limit_cooldown_applies_to_explanation():
+    gemini = create_provider()
+    groq = create_provider()
+    quota = FakeQuotaManager()
+
+    gemini.explain_result.side_effect = RuntimeError(
+        "429 rate limit exceeded."
+    )
+
+    router = create_router(
+        gemini=gemini,
+        groq=groq,
+        quota_manager=quota,
+    )
+
+    result = router.explain_result(
+        "Explain the result.",
+        {"mean": 85},
+    )
+
+    assert result == "Analysis completed."
+    assert quota.cooldowns_set == [("gemini", 60)]
+    groq.explain_result.assert_called_once()
