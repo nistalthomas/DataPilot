@@ -3,6 +3,7 @@ import streamlit as st
 
 from app.dashboard import render_dashboard
 from app.data_explorer import render_data_explorer
+from app.visualizations import render_visualizations
 
 
 # --------------------------------------------------
@@ -13,18 +14,17 @@ st.set_page_config(
     page_title="DataPilot | AI Data Analytics",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
 
 # --------------------------------------------------
-# CUSTOM DARK PRO THEME
+# CUSTOM DARK THEME
 # --------------------------------------------------
 
 st.markdown(
     """
     <style>
-
     .stApp {
         background-color: #0B1120;
         color: #F1F5F9;
@@ -32,10 +32,13 @@ st.markdown(
 
     [data-testid="stSidebar"] {
         background-color: #111827;
-        border-right: 1px solid #1E293B;
     }
 
-    .block-container {
+    [data-testid="stSidebar"] h1 {
+        color: #60A5FA;
+    }
+
+    .main .block-container {
         padding-top: 2rem;
         padding-bottom: 2rem;
     }
@@ -48,57 +51,38 @@ st.markdown(
         color: #CBD5E1;
     }
 
-    .brand-title {
-        font-size: 27px;
-        font-weight: 700;
+    div[data-testid="stMetric"] {
+        background-color: #111827;
+        border: 1px solid #263449;
+        padding: 15px;
+        border-radius: 10px;
+    }
+
+    div[data-testid="stMetricValue"] {
         color: #60A5FA;
-        margin-bottom: 0;
     }
 
-    .brand-subtitle {
-        font-size: 12px;
-        color: #94A3B8;
-        margin-top: 2px;
+    div[data-testid="stMetricLabel"] {
+        color: #CBD5E1;
     }
 
-    .section-label {
-        color: #94A3B8;
-        font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 1.5px;
-        margin-top: 30px;
-        margin-bottom: 10px;
-    }
-
-    hr {
-        border-color: #263449;
-    }
-
-    .stButton > button {
+    div.stButton > button {
         background-color: #2563EB;
         color: white;
         border: none;
         border-radius: 8px;
-        font-weight: 600;
+        padding: 0.5rem 1rem;
     }
 
-    .stButton > button:hover {
+    div.stButton > button:hover {
         background-color: #1D4ED8;
         color: white;
         border: none;
     }
 
-    [data-testid="stSidebar"] .stRadio label {
-        color: #CBD5E1;
-    }
-
-    footer {
-        visibility: hidden;
-    }
-
     </style>
     """,
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
 
@@ -108,22 +92,13 @@ st.markdown(
 
 with st.sidebar:
 
-    st.markdown(
-        """
-        <div class="brand-title">◈ DataPilot</div>
-        <div class="brand-subtitle">
-            AI-POWERED DATA ANALYTICS
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    st.markdown("# ◈ DataPilot")
+
+    st.caption("AI-Powered Data Analytics")
 
     st.divider()
 
-    st.markdown(
-        '<div class="section-label">WORKSPACE</div>',
-        unsafe_allow_html=True
-    )
+    st.markdown("### WORKSPACE")
 
     selected_page = st.radio(
         "Navigation",
@@ -133,22 +108,14 @@ with st.sidebar:
             "Visualizations",
             "Statistical Analysis",
             "AI Analyst",
-            "Reports"
+            "Reports",
         ],
-        label_visibility="collapsed"
+        label_visibility="collapsed",
     )
 
     st.divider()
 
-    st.markdown(
-        """
-        <div style="font-size:12px; color:#64748B;">
-            DataPilot v1.0<br>
-            Built with Python and Streamlit
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    st.caption("DataPilot | Version 1.0")
 
 
 # --------------------------------------------------
@@ -167,23 +134,31 @@ elif selected_page == "Data Explorer":
 
 elif selected_page == "Visualizations":
 
-    st.title("Visualizations")
-    st.info("Interactive charts will appear here.")
+    render_visualizations()
 
 
 elif selected_page == "Statistical Analysis":
 
     st.title("Statistical Analysis")
-    st.info("Statistical analysis tools will appear here.")
+
+    st.info(
+        "Statistical Analysis workspace will be implemented next."
+    )
 
 
 elif selected_page == "AI Analyst":
 
     st.title("AI Analyst")
-    st.info("Your Gemini and Groq-powered AI assistant will appear here.")
+
+    st.info(
+        "Your AI-powered data analyst will be implemented here."
+    )
 
 
 elif selected_page == "Reports":
 
     st.title("Reports")
-    st.info("Your downloadable analysis reports will appear here.")
+
+    st.info(
+        "Automated analytical reports will be implemented here."
+    )
