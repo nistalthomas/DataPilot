@@ -4,6 +4,7 @@ import streamlit as st
 from app.dashboard import render_dashboard
 from app.data_explorer import render_data_explorer
 from app.visualizations import render_visualizations
+from app.statistical_analysis import render_statistical_analysis
 
 
 # --------------------------------------------------
@@ -139,11 +140,7 @@ elif selected_page == "Visualizations":
 
 elif selected_page == "Statistical Analysis":
 
-    st.title("Statistical Analysis")
-
-    st.info(
-        "Statistical Analysis workspace will be implemented next."
-    )
+    render_statistical_analysis()
 
 
 elif selected_page == "AI Analyst":
