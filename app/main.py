@@ -5,6 +5,7 @@ from app.dashboard import render_dashboard
 from app.data_explorer import render_data_explorer
 from app.visualizations import render_visualizations
 from app.statistical_analysis import render_statistical_analysis
+from app.chat_interface import render_chat_interface
 
 
 # --------------------------------------------------
@@ -145,11 +146,7 @@ elif selected_page == "Statistical Analysis":
 
 elif selected_page == "AI Analyst":
 
-    st.title("AI Analyst")
-
-    st.info(
-        "Your AI-powered data analyst will be implemented here."
-    )
+    render_chat_interface()
 
 
 elif selected_page == "Reports":
